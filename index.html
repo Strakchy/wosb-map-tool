@@ -1,0 +1,525 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WoSB Map Pin Tool</title>
+<style>
+  body {
+    margin: 0;
+    background: #0e1116;
+    font-family: system-ui, sans-serif;
+    color: #fff;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  #topbar {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    background: rgba(0,0,0,0.75);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    z-index: 10;
+    flex-wrap: wrap;
+    backdrop-filter: blur(6px);
+  }
+
+  button {
+    padding: 8px 12px;
+    cursor: pointer;
+    border: 1px solid rgba(255,255,255,.18);
+    background: rgba(255,255,255,.06);
+    color: white;
+    border-radius: 10px;
+  }
+  button:hover { background: rgba(255,255,255,.10); }
+  button:active { transform: translateY(1px); }
+
+  #coords { font-weight: 800; }
+
+  .muted { opacity: .7; font-size: 13px; }
+  .rot {
+    display: flex; align-items: center; gap: 8px;
+    padding-left: 8px;
+    border-left: 1px solid rgba(255,255,255,.14);
+  }
+
+  canvas { display: block; }
+
+  /* How-to panel */
+  #howto {
+    position: fixed;
+    right: 12px;
+    top: 64px;
+    width: 320px;
+    max-width: calc(100vw - 24px);
+    background: rgba(0,0,0,0.70);
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 14px;
+    padding: 12px 12px 10px;
+    z-index: 9;
+    backdrop-filter: blur(6px);
+  }
+  #howtoHeader {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  #howtoHeader b { font-size: 14px; letter-spacing: .2px; }
+  #howto ul { margin: 8px 0 0 18px; padding: 0; }
+  #howto li { margin: 6px 0; color: rgba(255,255,255,.92); font-size: 13px; }
+  #howto small { color: rgba(255,255,255,.75); }
+  #howtoToggle {
+    padding: 6px 10px;
+    border-radius: 10px;
+    font-size: 12px;
+  }
+  #howtoBody.hidden { display: none; }
+
+  /* Mobile hint */
+  @media (max-width: 700px) {
+    #howto { width: 280px; }
+    #topbar { gap: 8px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="topbar">
+  <button id="reset">Reset View</button>
+  <button id="clear">Clear Pin</button>
+  <span id="coords">No pin placed</span>
+
+  <div class="rot">
+    <button id="rotL" title="Rotate left 15°">⟲</button>
+    <button id="rotR" title="Rotate right 15°">⟳</button>
+    <span class="muted" id="modeText">Mode: Pin</span>
+  </div>
+
+  <span class="muted">Zoom: Wheel • Pan: Drag • Rotate: Drag handle / Alt+Wheel</span>
+</div>
+
+<div id="howto">
+  <div id="howtoHeader">
+    <b>How to use</b>
+    <button id="howtoToggle">Hide</button>
+  </div>
+  <div id="howtoBody">
+    <ul>
+      <li><b>Left-click</b> to place the pin.</li>
+      <li><b>Drag</b> to pan. <b>Mouse wheel</b> to zoom.</li>
+      <li>To set direction: <b>drag the small handle</b> on the ring around the pin.</li>
+      <li>Fine-tune: hold <b>Alt + wheel</b> to rotate, or use ⟲ / ⟳ (15°).</li>
+      <li>Screenshot: <b>Win + Shift + S</b>, then paste into Discord.</li>
+    </ul>
+    <small>Tip: 0° points “North / Up” on the map.</small>
+  </div>
+</div>
+
+<canvas id="c"></canvas>
+
+<script>
+const MAP_WIDTH = 1863;
+const MAP_HEIGHT = 1551;
+const MAP_URL = "map.png";
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+const coordsEl = document.getElementById("coords");
+const resetBtn = document.getElementById("reset");
+const clearBtn = document.getElementById("clear");
+const rotLBtn = document.getElementById("rotL");
+const rotRBtn = document.getElementById("rotR");
+const modeText = document.getElementById("modeText");
+
+const howtoToggle = document.getElementById("howtoToggle");
+const howtoBody = document.getElementById("howtoBody");
+
+howtoToggle.addEventListener("click", () => {
+  const hidden = howtoBody.classList.toggle("hidden");
+  howtoToggle.textContent = hidden ? "Show" : "Hide";
+});
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resizeCanvas();
+
+let img = new Image();
+img.src = MAP_URL;
+
+// View state
+let scale = 1;
+let offsetX = 0;
+let offsetY = 0;
+
+// Interaction
+let isDraggingMap = false;
+let dragStart = {x:0,y:0};
+let pointerDown = {x:0,y:0};
+const CLICK_THRESHOLD_PX = 6;
+
+let pin = null; // {x,y,angleDeg}
+let rotateMode = false; // optional "game-feel" mode toggle
+
+// For dragging the rotation handle
+let isDraggingHandle = false;
+
+img.onload = () => {
+  centerMap();
+  draw();
+};
+
+function centerMap() {
+  scale = Math.min(canvas.width / MAP_WIDTH, canvas.height / MAP_HEIGHT);
+  offsetX = (canvas.width - MAP_WIDTH * scale) / 2;
+  offsetY = (canvas.height - MAP_HEIGHT * scale) / 2 + 20;
+}
+
+function clamp(v, min, max){ return Math.max(min, Math.min(max, v)); }
+
+function normalizeAngle(deg) {
+  deg = Math.round(deg) % 360;
+  if (deg < 0) deg += 360;
+  return deg;
+}
+
+function updateUI() {
+  if (!pin) {
+    coordsEl.textContent = "No pin placed";
+  } else {
+    coordsEl.textContent = `Pinned: x=${pin.x}, y=${pin.y}, dir=${pin.angleDeg}°`;
+  }
+  modeText.textContent = `Mode: ${rotateMode ? "Rotate" : "Pin"}`;
+}
+
+function screenToMap(x,y){
+  return { x: (x - offsetX) / scale, y: (y - offsetY) / scale };
+}
+
+function mapToScreen(x,y){
+  return { x: x * scale + offsetX, y: y * scale + offsetY };
+}
+
+function placePinAtScreen(x, y) {
+  const mp = screenToMap(x, y);
+  if (mp.x < 0 || mp.x > MAP_WIDTH || mp.y < 0 || mp.y > MAP_HEIGHT) return;
+
+  const angleDeg = pin ? pin.angleDeg : 0;
+  pin = { x: Math.round(mp.x), y: Math.round(mp.y), angleDeg };
+  updateUI();
+  draw();
+}
+
+function setPinAngleFromScreen(x, y) {
+  if (!pin) return;
+  const mp = screenToMap(x, y);
+
+  // Compute angle where 0° is "up/north"
+  const dx = mp.x - pin.x;
+  const dy = mp.y - pin.y;
+
+  // atan2 gives angle from +x axis; we want 0° at up, so rotate by +90 and invert
+  // We can do: angle = atan2(dy, dx) in radians -> degrees -> +90
+  let deg = Math.atan2(dy, dx) * 180 / Math.PI + 90;
+  deg = normalizeAngle(deg);
+  pin.angleDeg = deg;
+  updateUI();
+  draw();
+}
+
+/* Drawing */
+function drawCompassRingAndHandle(p) {
+  const ringR = 42 / scale;
+  const handleR = 8 / scale;
+  const arrowLen = 52 / scale;
+  const arrowHead = 10 / scale;
+
+  // Ring
+  ctx.lineWidth = 3 / scale;
+  ctx.strokeStyle = "rgba(255,255,255,0.75)";
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, ringR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Cardinal ticks (N/E/S/W)
+  ctx.lineWidth = 3 / scale;
+  ctx.strokeStyle = "rgba(255,255,255,0.55)";
+  const ticks = [
+    {a: 0, len: 10/scale},   // N
+    {a: 90, len: 7/scale},   // E
+    {a: 180, len: 7/scale},  // S
+    {a: 270, len: 7/scale},  // W
+  ];
+  for (const t of ticks) {
+    const ang = (t.a - 90) * Math.PI / 180;
+    const x1 = p.x + Math.cos(ang) * (ringR - t.len);
+    const y1 = p.y + Math.sin(ang) * (ringR - t.len);
+    const x2 = p.x + Math.cos(ang) * (ringR + t.len);
+    const y2 = p.y + Math.sin(ang) * (ringR + t.len);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+
+  // Direction arrow (0° = up)
+  const ang = (p.angleDeg - 90) * Math.PI / 180;
+  const x2 = p.x + Math.cos(ang) * arrowLen;
+  const y2 = p.y + Math.sin(ang) * arrowLen;
+
+  ctx.lineWidth = 5 / scale;
+  ctx.strokeStyle = "rgba(255, 60, 60, 0.95)";
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  // Arrow head
+  const left = ang + Math.PI * 0.85;
+  const right = ang - Math.PI * 0.85;
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 + Math.cos(left) * arrowHead, y2 + Math.sin(left) * arrowHead);
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 + Math.cos(right) * arrowHead, y2 + Math.sin(right) * arrowHead);
+  ctx.stroke();
+
+  // Handle position sits on ring in the arrow direction
+  const hx = p.x + Math.cos(ang) * ringR;
+  const hy = p.y + Math.sin(ang) * ringR;
+
+  ctx.fillStyle = "rgba(255, 60, 60, 1)";
+  ctx.beginPath();
+  ctx.arc(hx, hy, handleR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Handle outline for visibility
+  ctx.lineWidth = 2 / scale;
+  ctx.strokeStyle = "rgba(0,0,0,0.6)";
+  ctx.beginPath();
+  ctx.arc(hx, hy, handleR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  return { hx, hy, handleR };
+}
+
+function drawPin(p) {
+  // Pin base marker
+  const r = 12 / scale;
+  const cross = 18 / scale;
+
+  ctx.lineWidth = 4 / scale;
+  ctx.strokeStyle = "rgba(255, 60, 60, 0.95)";
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.lineWidth = 3 / scale;
+  ctx.beginPath();
+  ctx.moveTo(p.x - cross, p.y);
+  ctx.lineTo(p.x + cross, p.y);
+  ctx.moveTo(p.x, p.y - cross);
+  ctx.lineTo(p.x, p.y + cross);
+  ctx.stroke();
+
+  const handle = drawCompassRingAndHandle(p);
+
+  // Screenshot badge near pin
+  const label = `x=${p.x}, y=${p.y} • ${p.angleDeg}°`;
+  ctx.font = `${22 / scale}px system-ui`;
+  const tw = ctx.measureText(label).width;
+  const pad = 10 / scale;
+
+  let bx = p.x + (28 / scale);
+  let by = p.y - (54 / scale);
+  bx = clamp(bx, 6 / scale, MAP_WIDTH - (tw + pad*2) - 6 / scale);
+  by = clamp(by, 6 / scale, MAP_HEIGHT - (34 / scale) - 6 / scale);
+
+  ctx.fillStyle = "rgba(0,0,0,0.6)";
+  ctx.fillRect(bx, by, tw + pad*2, 34 / scale);
+  ctx.fillStyle = "white";
+  ctx.fillText(label, bx + pad, by + (24 / scale));
+
+  return handle; // used for hit testing
+}
+
+let lastHandleScreen = null; // {x,y,r} cached each draw for hit testing
+
+function draw() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+
+  ctx.drawImage(img, 0, 0);
+
+  lastHandleScreen = null;
+  if (pin) {
+    const handle = drawPin(pin);
+    // convert handle map coords to screen coords for hit testing
+    const s = mapToScreen(handle.hx, handle.hy);
+    lastHandleScreen = { x: s.x, y: s.y, r: handle.handleR * scale };
+  }
+
+  ctx.restore();
+}
+
+/* Hit testing for rotation handle */
+function isOverHandle(screenX, screenY) {
+  if (!lastHandleScreen) return false;
+  const dx = screenX - lastHandleScreen.x;
+  const dy = screenY - lastHandleScreen.y;
+  return Math.hypot(dx, dy) <= (lastHandleScreen.r + 6); // small forgiveness
+}
+
+/* Mouse interactions */
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+canvas.addEventListener("mousedown", e=>{
+  pointerDown.x = e.clientX;
+  pointerDown.y = e.clientY;
+
+  // Right click toggles rotate mode (game-feel)
+  if (e.button === 2) {
+    rotateMode = !rotateMode;
+    updateUI();
+    return;
+  }
+
+  // If pin exists and cursor is on handle, start dragging handle
+  if (pin && isOverHandle(e.clientX, e.clientY)) {
+    isDraggingHandle = true;
+    setPinAngleFromScreen(e.clientX, e.clientY);
+    return;
+  }
+
+  // If rotate mode and pin exists: dragging anywhere rotates (like a tool)
+  if (rotateMode && pin) {
+    isDraggingHandle = true;
+    setPinAngleFromScreen(e.clientX, e.clientY);
+    return;
+  }
+
+  // Otherwise drag map
+  isDraggingMap = true;
+  dragStart.x = e.clientX - offsetX;
+  dragStart.y = e.clientY - offsetY;
+});
+
+canvas.addEventListener("mousemove", e=>{
+  if (isDraggingHandle) {
+    setPinAngleFromScreen(e.clientX, e.clientY);
+    return;
+  }
+  if (isDraggingMap) {
+    offsetX = e.clientX - dragStart.x;
+    offsetY = e.clientY - dragStart.y;
+    draw();
+  }
+});
+
+canvas.addEventListener("mouseup", e=>{
+  if (isDraggingHandle) {
+    isDraggingHandle = false;
+    return;
+  }
+  if (!isDraggingMap) return;
+  isDraggingMap = false;
+
+  const dx = e.clientX - pointerDown.x;
+  const dy = e.clientY - pointerDown.y;
+  const dist = Math.hypot(dx, dy);
+
+  // Place pin only if it was a click (not a pan)
+  if (dist <= CLICK_THRESHOLD_PX) {
+    placePinAtScreen(e.clientX, e.clientY);
+  }
+});
+
+canvas.addEventListener("wheel", e=>{
+  e.preventDefault();
+
+  // Alt+Wheel rotates pin if exists
+  if (e.altKey && pin) {
+    const delta = e.deltaY < 0 ? 5 : -5;
+    pin.angleDeg = normalizeAngle(pin.angleDeg + delta);
+    updateUI();
+    draw();
+    return;
+  }
+
+  // Otherwise zoom
+  const zoomIntensity = 0.1;
+  const direction = e.deltaY < 0 ? 1 : -1;
+  const zoom = 1 + direction * zoomIntensity;
+
+  const mouseX = e.clientX;
+  const mouseY = e.clientY;
+
+  const wx = (mouseX - offsetX) / scale;
+  const wy = (mouseY - offsetY) / scale;
+
+  scale *= zoom;
+
+  offsetX = mouseX - wx * scale;
+  offsetY = mouseY - wy * scale;
+
+  draw();
+}, {passive:false});
+
+/* Buttons */
+resetBtn.onclick = ()=>{
+  centerMap();
+  draw();
+};
+
+clearBtn.onclick = ()=>{
+  pin = null;
+  rotateMode = false;
+  updateUI();
+  draw();
+};
+
+rotLBtn.onclick = ()=>{
+  if (!pin) return;
+  pin.angleDeg = normalizeAngle(pin.angleDeg - 15);
+  updateUI();
+  draw();
+};
+rotRBtn.onclick = ()=>{
+  if (!pin) return;
+  pin.angleDeg = normalizeAngle(pin.angleDeg + 15);
+  updateUI();
+  draw();
+};
+
+/* Keyboard helpers */
+window.addEventListener("keydown", (e) => {
+  if (e.key === "r" || e.key === "R") {
+    rotateMode = !rotateMode;
+    updateUI();
+  }
+  if (!pin) return;
+  if (e.key === "ArrowLeft") { pin.angleDeg = normalizeAngle(pin.angleDeg - 5); updateUI(); draw(); }
+  if (e.key === "ArrowRight") { pin.angleDeg = normalizeAngle(pin.angleDeg + 5); updateUI(); draw(); }
+});
+
+/* Resize */
+window.addEventListener("resize", ()=>{
+  resizeCanvas();
+  centerMap();
+  draw();
+});
+
+updateUI();
+</script>
+
+</body>
+</html>
